@@ -396,18 +396,30 @@ class MainActivity : Activity() {
         // TYPE2 bulk-paint protocol: compress consecutive equal pixels into
         // 7-byte run instructions, then place at most 14 instructions in each
         // unencrypted data packet (maximum payload 100 bytes).
+        // The editor is 10 columns x 30 rows, while the physical curtain
+        // is wired as 10 vertical strings of 30 LEDs. Serialize column-first:
+        // all 30 LEDs of string 0, then all 30 of string 1, and so on.
+        val physicalOrder = IntArray(300)
+        var writeIndex = 0
+        for (column in 0 until 10) {
+            for (row in 0 until 30) {
+                physicalOrder[writeIndex++] = grid.pixels[row * 10 + column]
+            }
+        }
+
         val runs = mutableListOf<ByteArray>()
         var i = 0
-        while (i < grid.pixels.size) {
-            val color = grid.pixels[i]
+        while (i < physicalOrder.size) {
+            val color = physicalOrder[i]
             var run = 1
-            while (i + run < grid.pixels.size && grid.pixels[i + run] == color && run < 255) {
+            while (i + run < physicalOrder.size && physicalOrder[i + run] == color && run < 255) {
                 run++
             }
             val red = (color shr 16) and 0xff
             val green = (color shr 8) and 0xff
             val blue = color and 0xff
-            runs.add(bytes(0x00, run, red shr 3, green shr 3, blue shr 3, 0x02, 0x32))
+            // TYPE2 bulk paint records carry 8-bit RGB values.
+            runs.add(bytes(0x00, run, red, green, blue, 0x02, 0x32))
             i += run
         }
 
