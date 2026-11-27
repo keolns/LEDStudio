@@ -49,6 +49,8 @@ class MainActivity : Activity() {
     private val writeQueue = ArrayDeque<PendingWrite>()
     private var ready = false
     private var bleConnected = false
+    private var deviceOn = false
+    private var negotiatedMtu = 23
     private var writeInFlight = false
     private var activeWriteDelay = 0L
     private var selectedColor = 0xffff3030.toInt()
@@ -127,6 +129,11 @@ class MainActivity : Activity() {
         )
         root.addView(testButtons)
 
+        root.addView(
+            btn("Передать рисунок • 300 LED") { sendFullDrawing() },
+            LinearLayout.LayoutParams(-1, -2)
+        )
+
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         actions.addView(btn("Очистить") { grid.clear() }, LinearLayout.LayoutParams(0, -2, 1f))
         actions.addView(btn("Залить") { grid.fill(selectedColor) }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -154,6 +161,8 @@ class MainActivity : Activity() {
     private fun disconnect() {
         ready = false
         bleConnected = false
+        deviceOn = false
+        negotiatedMtu = 23
         writeQueue.clear()
         writeInFlight = false
         gatt?.disconnect()
@@ -201,13 +210,24 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (newState == BluetoothProfile.STATE_CONNECTED && statusCode == BluetoothGatt.GATT_SUCCESS) {
                     bleConnected = true
-                    status.text = "BLE подключено • поиск характеристик…"
-                    g.discoverServices()
+                    deviceOn = false
+                    status.text = "BLE подключено • запрос MTU…"
+                    if (!g.requestMtu(247)) {
+                        g.discoverServices()
+                    }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     bleConnected = false
                     ready = false
                     status.text = "BLE отключено (код $statusCode)"
                 }
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, statusCode: Int) {
+            negotiatedMtu = if (statusCode == BluetoothGatt.GATT_SUCCESS) mtu else 23
+            runOnUiThread {
+                status.text = "BLE MTU: $negotiatedMtu • поиск характеристик…"
+                g.discoverServices()
             }
         }
 
@@ -255,8 +275,13 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 finishedWrites++
-                val delay = activeWriteDelay
+                    val delay = activeWriteDelay
                 activeWriteDelay = 0
+                if (writeQueue.isEmpty()) {
+                    if (activeAction.startsWith("Тест") || activeAction.startsWith("Передача рисунка")) {
+                        deviceOn = true
+                    }
+                }
                 handler.postDelayed({ writeNext() }, delay)
             }
         }
@@ -322,15 +347,14 @@ class MainActivity : Activity() {
             0x0f, 0x53, 0x47, 0x4c, 0x53, 0x00, 0x00, 0x64, 0x50,
             r5, g5, b5, r5, g5, b5, 0x32
         )
-        enqueueWrites(
-            "Тест цвета всей гирлянды",
-            listOf(
-                PendingWrite(command, encryptType2(
-                    bytes(0x05, 0x54, 0x55, 0x52, 0x4e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                ), 500),
-                PendingWrite(command, encryptType2(sgls))
-            )
-        )
+        val writes = mutableListOf<PendingWrite>()
+        if (!deviceOn) {
+            writes.add(PendingWrite(command, encryptType2(
+                bytes(0x05, 0x54, 0x55, 0x52, 0x4e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            ), 1800))
+        }
+        writes.add(PendingWrite(command, encryptType2(sgls)))
+        enqueueWrites("Тест цвета всей гирлянды", writes)
     }
 
     private fun sendSinglePixelTest(index: Int, color: Int) {
@@ -347,15 +371,84 @@ class MainActivity : Activity() {
             0x0d, 0x44, 0x4f, 0x4f, 0x44, 0x01, 0x00, index,
             0x02, 0x32, red, green, blue, 0x64, 0x00, 0x00
         )
-        enqueueWrites(
-            "Тест точки $index",
-            listOf(
-                PendingWrite(command, encryptType2(
-                    bytes(0x05, 0x54, 0x55, 0x52, 0x4e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                ), 500),
-                PendingWrite(command, encryptType2(graffiti))
-            )
+        val writes = mutableListOf<PendingWrite>()
+        if (!deviceOn) {
+            writes.add(PendingWrite(command, encryptType2(
+                bytes(0x05, 0x54, 0x55, 0x52, 0x4e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            ), 1800))
+        }
+        writes.add(PendingWrite(command, encryptType2(graffiti)))
+        enqueueWrites("Тест точки $index", writes)
+    }
+
+    private fun sendFullDrawing() {
+        val command = writeChar
+        val colourData = colorDataChar
+        if (!ready || command == null || colourData == null) {
+            status.text = "Нужны подключение и характеристики FFF0/9600 + FFF0/960A"
+            return
+        }
+        if (negotiatedMtu < 103) {
+            status.text = "MTU=$negotiatedMtu. Для пакетной отправки требуется MTU не меньше 103; рисунок не отправлен."
+            return
+        }
+
+        // TYPE2 bulk-paint protocol: compress consecutive equal pixels into
+        // 7-byte run instructions, then place at most 14 instructions in each
+        // unencrypted data packet (maximum payload 100 bytes).
+        val runs = mutableListOf<ByteArray>()
+        var i = 0
+        while (i < grid.pixels.size) {
+            val color = grid.pixels[i]
+            var run = 1
+            while (i + run < grid.pixels.size && grid.pixels[i + run] == color && run < 255) {
+                run++
+            }
+            val red = (color shr 16) and 0xff
+            val green = (color shr 8) and 0xff
+            val blue = color and 0xff
+            runs.add(bytes(0x00, run, red shr 3, green shr 3, blue shr 3, 0x02, 0x32))
+            i += run
+        }
+
+        val chunks = runs.chunked(14)
+        if (chunks.size > 255) {
+            status.text = "Слишком много цветовых сегментов для одного сеанса"
+            return
+        }
+
+        val writes = mutableListOf<PendingWrite>()
+        if (!deviceOn) {
+            writes.add(PendingWrite(command, encryptType2(
+                bytes(0x05, 0x54, 0x55, 0x52, 0x4e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            ), 1800))
+        }
+
+        // Configure the physical controller for the requested 300-pixel matrix.
+        val countPacket = bytes(
+            0x09, 0x4c, 0x41, 0x4d, 0x50, 0x4e,
+            0x01, 0x2c, 0x01, 0x2c, 0, 0, 0, 0, 0, 0
         )
+        writes.add(PendingWrite(command, encryptType2(countPacket), 250))
+
+        val doot = bytes(0x04, 0x44, 0x4f, 0x4f, 0x54, chunks.size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        writes.add(PendingWrite(command, encryptType2(doot), 100))
+
+        chunks.forEachIndexed { sequence, chunk ->
+            val payload = ByteArray(2 + chunk.size * 7)
+            payload[0] = (payload.size - 1).toByte()
+            payload[1] = sequence.toByte()
+            chunk.forEachIndexed { index, instruction ->
+                System.arraycopy(instruction, 0, payload, 2 + index * 7, 7)
+            }
+            writes.add(PendingWrite(colourData, payload, 35))
+        }
+
+        val dootcp = bytes(0x06, 0x44, 0x4f, 0x4f, 0x54, 0x43, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        val dtartcy = bytes(0x08, 0x44, 0x54, 0x41, 0x52, 0x54, 0x43, 0x59, 0x01, 0, 0, 0, 0, 0, 0, 0)
+        writes.add(PendingWrite(command, encryptType2(dootcp), 100))
+        writes.add(PendingWrite(command, encryptType2(dtartcy)))
+        enqueueWrites("Передача рисунка 300 LED", writes)
     }
 
     private fun enqueueWrites(action: String, writes: List<PendingWrite>) {
