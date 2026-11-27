@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val writeQueue = ArrayDeque<PendingWrite>()
     private var ready = false
+    private var bleConnected = false
     private var writeInFlight = false
     private var activeWriteDelay = 0L
     private var selectedColor = 0xffff3030.toInt()
@@ -152,6 +153,7 @@ class MainActivity : Activity() {
 
     private fun disconnect() {
         ready = false
+        bleConnected = false
         writeQueue.clear()
         writeInFlight = false
         gatt?.disconnect()
@@ -198,9 +200,11 @@ class MainActivity : Activity() {
         override fun onConnectionStateChange(g: BluetoothGatt, statusCode: Int, newState: Int) {
             runOnUiThread {
                 if (newState == BluetoothProfile.STATE_CONNECTED && statusCode == BluetoothGatt.GATT_SUCCESS) {
+                    bleConnected = true
                     status.text = "BLE подключено • поиск характеристик…"
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    bleConnected = false
                     ready = false
                     status.text = "BLE отключено (код $statusCode)"
                 }
@@ -285,7 +289,7 @@ class MainActivity : Activity() {
 
     private fun scheduleReady(g: BluetoothGatt, notificationsEnabled: Boolean) {
         handler.postDelayed({
-            if (gatt === g && g.connected) {
+            if (gatt === g && bleConnected) {
                 ready = true
                 status.text = "Подключено: ISP-D0BA07\nГотово к тестовой передаче" +
                     if (notificationsEnabled) " • Notify включён" else " • без Notify"
@@ -376,7 +380,7 @@ class MainActivity : Activity() {
             return
         }
         val currentGatt = gatt
-        if (currentGatt == null || !currentGatt.isConnected) {
+        if (currentGatt == null || !bleConnected) {
             writeQueue.clear()
             status.text = "BLE отключено во время передачи"
             return
